@@ -1,0 +1,256 @@
+name: Release Signed Chart (OCI PoC)
+
+# PoC: package one chart, push it to GHCR, sign the digest, verify as a consumer.
+# It does not touch release.yml, gh-pages or index.yaml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      chart:
+        description: Chart directory under charts/
+        default: newrelic-logging
+        required: true
+  push:
+    tags:
+      - "signed-chart-*"
+
+permissions:
+  contents: read
+
+env:
+  CHART: ${{ inputs.chart || 'newrelic-logging' }}
+  HELM_VERSION: v3.17.3
+  OIDC_ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  publish:
+    name: Package, push and sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push to GHCR
+      id-token: write # keyless signing (OIDC)
+      attestations: write # SLSA build provenance
+    outputs:
+      repo: ${{ steps.vars.outputs.repo }}
+      version: ${{ steps.vars.outputs.version }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Compute variables
+        id: vars
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}" # GHCR needs lowercase
+          echo "repo=ghcr.io/${owner}/charts" >> "$GITHUB_OUTPUT"
+          echo "version=$(yq '.version' "charts/${CHART}/Chart.yaml")" >> "$GITHUB_OUTPUT"
+
+      - name: Baseline
+        run: |
+          total=$(find charts -mindepth 1 -maxdepth 1 -type d | wc -l)
+          {
+            echo "### Baseline"
+            echo "- Charts under charts/: ${total}"
+            echo "- Signed artifacts before this PoC: 0"
+            echo "- Chart used: ${CHART}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Lint and build dependencies
+        run: |
+          # Register every dependency repo declared by the chart
+          i=0
+          for url in $(yq '.dependencies[].repository' "charts/${CHART}/Chart.yaml" | grep '^http' | sort -u); do
+            i=$((i + 1))
+            helm repo add "dep${i}" "$url"
+          done
+          helm repo update
+          helm dependency build "charts/${CHART}"
+          helm lint "charts/${CHART}"
+
+      - name: Generate ephemeral GPG key (Helm provenance)
+        run: |
+          # Throwaway key: lives only in this runner, never stored anywhere
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --pinentry-mode loopback --passphrase '' \
+            --quick-generate-key "signed-charts-poc <poc@example.invalid>" rsa3072 sign 1d
+          # Helm reads legacy keyring files
+          gpg --export-secret-keys > "$RUNNER_TEMP/secring.gpg"
+          gpg --export > "$RUNNER_TEMP/pubring.gpg"
+
+      - name: Package and sign (helm provenance)
+        run: |
+          mkdir -p out
+          helm package "charts/${CHART}" --destination out \
+            --sign --key "signed-charts-poc" --keyring "$RUNNER_TEMP/secring.gpg"
+          ls -l out
+          rm -f "$RUNNER_TEMP/secring.gpg"
+
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          echo "$TOKEN" | cosign login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push chart (tgz + prov) and capture digest
+        id: push
+        run: |
+          helm push "out/${CHART}-${{ steps.vars.outputs.version }}.tgz" "oci://${{ steps.vars.outputs.repo }}" 2>&1 | tee push.log
+          digest=$(sed -n 's/^Digest: //p' push.log)
+          test -n "$digest"
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+          echo "Pushed digest: ${digest}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Sign digest with cosign (keyless)
+        run: |
+          cosign sign --yes "${{ steps.vars.outputs.repo }}/${CHART}@${{ steps.push.outputs.digest }}"
+
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-name: ${{ steps.vars.outputs.repo }}/${{ env.CHART }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Re-verify in the same workflow
+        run: |
+          ref="${{ steps.vars.outputs.repo }}/${CHART}@${{ steps.push.outputs.digest }}"
+          cosign verify "$ref" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release-signed-oci.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer "$OIDC_ISSUER"
+
+      - name: Publish the public GPG key
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpg-public-key
+          path: ${{ runner.temp }}/pubring.gpg
+
+  verify:
+    name: Consumer verification (clean job)
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read # no checkout and no write access, only public info
+    env:
+      REPO: ${{ needs.publish.outputs.repo }}
+      VERSION: ${{ needs.publish.outputs.version }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Download public GPG key
+        uses: actions/download-artifact@v4
+        with:
+          name: gpg-public-key
+
+      - name: Verify cosign signature (identity + issuer)
+        run: |
+          cosign verify "${REPO}/${CHART}@${DIGEST}" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release-signed-oci.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer "$OIDC_ISSUER"
+
+      - name: Verify SLSA provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "oci://${REPO}/${CHART}@${DIGEST}" --owner "$GITHUB_REPOSITORY_OWNER"
+
+      - name: Pull and verify helm provenance
+        run: |
+          helm pull "oci://${REPO}/${CHART}" --version "$VERSION" --verify --keyring pubring.gpg 2>&1 | tee pull.log
+          grep -q "^Digest: ${DIGEST}$" pull.log # the pulled artifact is the signed one
+          ls -l "${CHART}-${VERSION}.tgz" "${CHART}-${VERSION}.tgz.prov"
+
+  negative:
+    name: Negative tests (must fail)
+    needs: [publish, verify]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write # push the tampered chart
+    env:
+      REPO: ${{ needs.publish.outputs.repo }}
+      VERSION: ${{ needs.publish.outputs.version }}
+      DIGEST: ${{ needs.publish.outputs.digest }}
+    steps:
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Download public GPG key
+        uses: actions/download-artifact@v4
+        with:
+          name: gpg-public-key
+
+      - name: Unexpected signer identity is rejected
+        run: |
+          if cosign verify "${REPO}/${CHART}@${DIGEST}" \
+            --certificate-identity "https://github.com/attacker/helm-charts/.github/workflows/release-signed-oci.yml@refs/heads/master" \
+            --certificate-oidc-issuer "$OIDC_ISSUER"; then
+            echo "FAIL: verification passed with a wrong identity"; exit 1
+          fi
+          echo "OK: wrong identity rejected"
+
+      - name: Tampered chart bytes fail helm verify
+        run: |
+          helm pull "oci://${REPO}/${CHART}" --version "$VERSION" --verify --keyring pubring.gpg
+          mkdir tamper && tar -xzf "${CHART}-${VERSION}.tgz" -C tamper
+          echo "# injected" >> "tamper/${CHART}/values.yaml"
+          # Repack without helm so the name and version stay identical, then reuse the original .prov
+          tar -czf "tamper/${CHART}-${VERSION}.tgz" -C tamper "${CHART}"
+          cp "${CHART}-${VERSION}.tgz.prov" "tamper/${CHART}-${VERSION}.tgz.prov"
+          if helm verify "tamper/${CHART}-${VERSION}.tgz" --keyring pubring.gpg; then
+            echo "FAIL: helm verify accepted a tampered chart"; exit 1
+          fi
+          echo "OK: tampered chart rejected by helm verify"
+
+      - name: Unsigned (tampered) artifact in the registry fails cosign
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          rm -rf evil && mkdir evil && tar -xzf "${CHART}-${VERSION}.tgz" -C evil
+          echo "# injected" >> "evil/${CHART}/values.yaml"
+          evil_version="${VERSION}-tampered.${GITHUB_RUN_ID}"
+          sed -i "s/^version: .*/version: ${evil_version}/" "evil/${CHART}/Chart.yaml"
+          helm package "evil/${CHART}" --destination evil-out
+          helm push "evil-out/${CHART}-${evil_version}.tgz" "oci://${REPO}" 2>&1 | tee evil.log
+          evil_digest=$(sed -n 's/^Digest: //p' evil.log)
+          test -n "$evil_digest"
+          if cosign verify "${REPO}/${CHART}@${evil_digest}" \
+            --certificate-identity "https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release-signed-oci.yml@${GITHUB_REF}" \
+            --certificate-oidc-issuer "$OIDC_ISSUER"; then
+            echo "FAIL: cosign accepted an unsigned artifact"; exit 1
+          fi
+          echo "OK: unsigned artifact rejected by cosign"
+
+      - name: Wrong GPG key is rejected
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/other"
+          mkdir -m 700 "$GNUPGHOME"
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key "other <other@example.invalid>" rsa3072 sign 1d
+          gpg --export > other-pubring.gpg
+          if helm verify "${CHART}-${VERSION}.tgz" --keyring other-pubring.gpg; then
+            echo "FAIL: helm verify accepted an unknown signer"; exit 1
+          fi
+          echo "OK: unknown GPG signer rejected"
