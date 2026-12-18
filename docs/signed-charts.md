@@ -59,6 +59,8 @@ gh attestation verify "oci://$REF@<digest>" --owner <owner>
 helm pull "oci://$REF" --version <version> --verify --keyring pubring.gpg
 ```
 
+Cosign version note: `sigstore/cosign-installer@v3` signs with cosign 2.x, which stores the signature as a legacy `sha256-<digest>.sig` tag. Cosign 3.x looks for the new bundle format by default and answers `no matching signatures exist`. With cosign 3.x add `--new-bundle-format=false --use-signed-timestamps=false` (verified locally with cosign v3.1.7). Moving the workflow to a cosign 3.x signer would remove the need for these flags.
+
 For identities from tag runs, use `refs/tags/signed-chart-...` as the ref. A regex form (`--certificate-identity-regexp`) is also possible.
 
 ## Comparison of techniques
@@ -89,7 +91,8 @@ For identities from tag runs, use `refs/tags/signed-chart-...` as the ref. A reg
 
 Fill in after running the workflow in the fork:
 
-- Run URL: _TBD_
-- Pushed digest: _TBD_
-- `verify` job: _TBD_
-- `negative` job: _TBD_
+- Run URL: https://github.com/vjripoll/helm-charts/actions/runs/50265359887 (commit `c09b00f4`, all 3 jobs green)
+- Pushed digest: `sha256:c4d6e3ff3bcdbc1184ed2ca9dcc53f736365fc8581a89f9057a2e7f84f8e2579`
+- SLSA attestation: https://github.com/vjripoll/helm-charts/attestations/83368119
+- `verify` job: cosign verify, `gh attestation verify` and `helm pull --verify` passed, and the pulled digest matched the signed one.
+- `negative` job: wrong identity rejected, tampered chart rejected by `helm verify`, unsigned tampered artifact (`sha256:e0a66762...`) rejected by cosign, unknown GPG signer rejected.
